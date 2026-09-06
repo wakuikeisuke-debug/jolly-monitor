@@ -45,6 +45,19 @@ export default {
         return json({ ok: true, notification });
       }
 
+      // Cron と同じ runScheduledMonitor() をHTTPから1回だけ直接実行する診断用。
+      // scheduled() が発火しない問題と、監視処理そのものの問題を切り分ける。
+      if (url.pathname === "/diagnose-run") {
+        const result = await runScheduledMonitor(env);
+        const heartbeat = (await stateGet(env, "cronHeartbeat")) || null;
+        return json({
+          ok: true,
+          invoked: "runScheduledMonitor",
+          result,
+          cronHeartbeat: heartbeat
+        });
+      }
+
       return json({ ok: false, error: "Not Found" }, 404);
     } catch (e) {
       return json({

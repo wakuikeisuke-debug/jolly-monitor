@@ -80,3 +80,12 @@ The scheduled handler now stores `cronHeartbeat` in the Durable Object on every 
 including the last error message when monitoring fails.
 
 Remove both diagnostic endpoints after troubleshooting.
+
+## 追加診断: /diagnose-run
+
+`https://jolly-monitor.wakui-keisuke.workers.dev/diagnose-run`
+
+Cron の `scheduled()` と同じ `runScheduledMonitor(env)` を、HTTPアクセスから1回だけ直接実行します。
+これにより、監視処理本体が正常か、Cloudflare Cron の発火だけが問題かを切り分けられます。
+
+実行後は `/diagnose` を開き、`cronHeartbeat` が `null` から時刻入りオブジェクトへ変わることを確認してください。

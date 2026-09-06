@@ -32,32 +32,6 @@ export default {
         return json({ ok: true, service: "jolly-monitor" });
       }
 
-      if (url.pathname === "/diagnose") {
-        const result = await diagnose(env);
-        return json(result, result.ok ? 200 : 500);
-      }
-
-      if (url.pathname === "/diagnose-notification") {
-        const notification = await sendNotification(
-          env,
-          "JOLLY ROGER監視の診断テスト通知です。"
-        );
-        return json({ ok: true, notification });
-      }
-
-      // Cron と同じ runScheduledMonitor() をHTTPから1回だけ直接実行する診断用。
-      // scheduled() が発火しない問題と、監視処理そのものの問題を切り分ける。
-      if (url.pathname === "/diagnose-run") {
-        const result = await runScheduledMonitor(env);
-        const heartbeat = (await stateGet(env, "cronHeartbeat")) || null;
-        return json({
-          ok: true,
-          invoked: "runScheduledMonitor",
-          result,
-          cronHeartbeat: heartbeat
-        });
-      }
-
       return json({ ok: false, error: "Not Found" }, 404);
     } catch (e) {
       return json({
@@ -66,7 +40,7 @@ export default {
       }, 500);
     }
   }
-};
+};};
 
 function json(value, status = 200) {
   return new Response(JSON.stringify(value, null, 2), {
@@ -109,7 +83,10 @@ async function runScheduledMonitor(env) {
       finishedAt: new Date().toISOString(),
       ok: true,
       error: null,
-      current: result.current
+      current: result.current,
+      pendingNotificationCount: result.pendingNotificationCount || 0,
+      notificationError: result.notificationError || null,
+      raidEventPageOk: result.raidEventPageOk
     });
 
     return result;
@@ -130,141 +107,6 @@ async function runScheduledMonitor(env) {
   }
 }
 
-async function diagnose(env) {
-  const report = {
-    ok: false,
-    checkedAt: new Date().toISOString(),
-    bindings: {
-      JOLLY_ID: !!env.JOLLY_ID,
-      JOLLY_PASSWORD: !!env.JOLLY_PASSWORD,
-      JOLLY_STATE: !!env.JOLLY_STATE,
-      PUSHOVER_APP_TOKEN: !!env.PUSHOVER_APP_TOKEN,
-      PUSHOVER_USER_KEY: !!env.PUSHOVER_USER_KEY
-    },
-    cronHeartbeat: null,
-    durableObject: null,
-    storedCookie: null,
-    ajaxWithStoredCookie: null,
-    loginRetry: null,
-    raidEventPage: null,
-    state: null,
-    pushover: {
-      configured: !!env.PUSHOVER_APP_TOKEN && !!env.PUSHOVER_USER_KEY
-    }
-  };
-
-  try {
-    report.cronHeartbeat = (await stateGet(env, "cronHeartbeat")) || null;
-    report.state = (await stateGet(env, "state")) || null;
-
-    const storedJar = (await stateGet(env, "cookieJar")) || {};
-    report.durableObject = { ok: true };
-    report.storedCookie = {
-      entryCount: Object.keys(storedJar).length
-    };
-
-    let jar = { ...storedJar };
-    let ajax = null;
-
-    try {
-      ajax = await fetchAjax(jar);
-      report.ajaxWithStoredCookie = {
-        ok: !!ajax.ok,
-        finalUrl: ajax.finalUrl || null,
-        preview:
-          ajax.ok
-            ? null
-            : String(ajax.preview || "").slice(0, 120)
-      };
-    } catch (e) {
-      report.ajaxWithStoredCookie = {
-        ok: false,
-        error: e && e.message ? e.message : String(e)
-      };
-    }
-
-    if (!ajax || !ajax.ok) {
-      const freshJar = {};
-
-      try {
-        await login(env, freshJar);
-        const retry = await fetchAjax(freshJar);
-
-        report.loginRetry = {
-          loginCallCompleted: true,
-          cookieEntryCount: Object.keys(freshJar).length,
-          ajaxOk: !!retry.ok,
-          finalUrl: retry.finalUrl || null,
-          preview:
-            retry.ok
-              ? null
-              : String(retry.preview || "").slice(0, 120)
-        };
-
-        if (retry.ok) {
-          ajax = retry;
-          jar = freshJar;
-        }
-      } catch (e) {
-        report.loginRetry = {
-          loginCallCompleted: false,
-          error: e && e.message ? e.message : String(e)
-        };
-      }
-    } else {
-      report.loginRetry = {
-        skipped: true,
-        reason: "stored cookie Ajax succeeded"
-      };
-    }
-
-    if (ajax && ajax.ok) {
-      const data = ajax.data || {};
-      report.ajaxData = {
-        ok: true,
-        fullRecoveryDatePresent:
-          Object.prototype.hasOwnProperty.call(data, "full_recovery_date"),
-        goldCollectPresent:
-          Object.prototype.hasOwnProperty.call(data, "gold_collect"),
-        raidMonsterFlagPresent:
-          Object.prototype.hasOwnProperty.call(data, "raid_monster_flg"),
-        raidMonsterFlag:
-          Object.prototype.hasOwnProperty.call(data, "raid_monster_flg")
-            ? data.raid_monster_flg
-            : null,
-        buildDataIsArray: Array.isArray(data.build_data)
-      };
-
-      try {
-        const raid = await fetchRaidEventState(jar);
-        report.raidEventPage = {
-          ok: true,
-          active: raid.active,
-          raw: raid.raw
-        };
-      } catch (e) {
-        report.raidEventPage = {
-          ok: false,
-          error: e && e.message ? e.message : String(e)
-        };
-      }
-    }
-
-    report.ok =
-      report.durableObject &&
-      report.durableObject.ok === true &&
-      report.ajaxData &&
-      report.ajaxData.ok === true &&
-      report.raidEventPage &&
-      report.raidEventPage.ok === true;
-
-    return report;
-  } catch (e) {
-    report.error = e && e.message ? e.message : String(e);
-    return report;
-  }
-}
-
 async function runMonitor(env, manual) {
   if (!env.JOLLY_ID || !env.JOLLY_PASSWORD) {
     throw new Error("Cloudflare Secrets の JOLLY_ID / JOLLY_PASSWORD が未設定です");
@@ -281,33 +123,52 @@ async function runMonitor(env, manual) {
     if (!ajax.ok) {
       throw new Error("ログイン後もJOLLY ROGERのAjax JSONを取得できませんでした");
     }
-
-    await statePut(env, "cookieJar", jar);
   }
 
   const data = ajax.data;
   const activeBuildIds = getActiveBuildIds(data.build_data);
-  const raidEvent = await fetchRaidEventState(jar);
+  const previous = (await stateGet(env, "state")) || null;
+
+  // レイドイベントページだけ一時取得失敗しても、紅玉・集金・建築・
+  // レイドモンスター監視を止めない。失敗時は直前のイベント状態を保持する。
+  let raidEvent = { ok: false, active: null, raw: null, error: null };
+  try {
+    const fetchedRaidEvent = await fetchRaidEventState(jar);
+    raidEvent = {
+      ok: true,
+      active: fetchedRaidEvent.active,
+      raw: fetchedRaidEvent.raw,
+      error: null
+    };
+  } catch (e) {
+    raidEvent.error = e && e.message ? e.message : String(e);
+    console.error("RAID EVENT PAGE ERROR:", raidEvent.error);
+  }
+
+  const raidEventActive = raidEvent.ok
+    ? raidEvent.active
+    : previous && typeof previous.raidEventActive === "boolean"
+      ? previous.raidEventActive
+      : false;
 
   const current = {
     rubyFull: String(data.full_recovery_date || "").trim() === "",
     collectable: Number(data.gold_collect || 0) >= 1,
     activeBuildIds,
     constructionComplete: false,
-    raidEventActive: raidEvent.active,
+    raidEventActive,
     raidMonsterPresent: Number(data.raid_monster_flg || 0) === 1,
     checkedAt: new Date().toISOString()
   };
 
-  const previous = (await stateGet(env, "state")) || null;
-  const notifications = [];
+  const newNotifications = [];
 
   if (previous) {
     if (previous.rubyFull === false && current.rubyFull === true) {
-      notifications.push("🔴 紅玉が満タンになりました");
+      newNotifications.push(makeNotification("ruby-full", "🔴 紅玉が満タンになりました"));
     }
     if (previous.collectable === false && current.collectable === true) {
-      notifications.push("💰 集金可能な建物があります");
+      newNotifications.push(makeNotification("collectable", "💰 集金可能な建物があります"));
     }
     if (Array.isArray(previous.activeBuildIds)) {
       const finishedBuildIds = previous.activeBuildIds.filter(
@@ -315,42 +176,45 @@ async function runMonitor(env, manual) {
       );
 
       if (finishedBuildIds.length > 0) {
-        notifications.push(
-          "🏗️ 建築が完了しました（" + finishedBuildIds.length + "件）"
+        newNotifications.push(
+          makeNotification(
+            "build-finished-" + finishedBuildIds.join("-"),
+            "🏗️ 建築が完了しました（" + finishedBuildIds.length + "件）"
+          )
         );
       }
     }
 
     if (
+      raidEvent.ok &&
       previous.raidEventActive === false &&
       current.raidEventActive === true
     ) {
-      notifications.push("🏴‍☠️ レイドイベントが開始しました");
+      newNotifications.push(makeNotification("raid-event-start", "🏴‍☠️ レイドイベントが開始しました"));
     }
 
     if (
       previous.raidMonsterPresent === false &&
       current.raidMonsterPresent === true
     ) {
-      notifications.push("⚔️ レイドモンスターが出現しました");
+      newNotifications.push(makeNotification("raid-monster", "⚔️ レイドモンスターが出現しました"));
     }
   } else {
-    // 新フィールド導入直後にすでに開催・出現中なら、初回だけ通知する。
-    if (current.raidEventActive === true) {
-      notifications.push("🏴‍☠️ レイドイベントが開始しています");
+    if (raidEvent.ok && current.raidEventActive === true) {
+      newNotifications.push(makeNotification("raid-event-initial", "🏴‍☠️ レイドイベントが開始しています"));
     }
     if (current.raidMonsterPresent === true) {
-      notifications.push("⚔️ レイドモンスターが出現しています");
+      newNotifications.push(makeNotification("raid-monster-initial", "⚔️ レイドモンスターが出現しています"));
     }
   }
 
-  // 旧stateからの移行時も、現在開催中なら1回だけ通知する。
   if (
     previous &&
+    raidEvent.ok &&
     typeof previous.raidEventActive !== "boolean" &&
     current.raidEventActive === true
   ) {
-    notifications.push("🏴‍☠️ レイドイベントが開始しています");
+    newNotifications.push(makeNotification("raid-event-migration", "🏴‍☠️ レイドイベントが開始しています"));
   }
 
   if (
@@ -358,22 +222,30 @@ async function runMonitor(env, manual) {
     typeof previous.raidMonsterPresent !== "boolean" &&
     current.raidMonsterPresent === true
   ) {
-    notifications.push("⚔️ レイドモンスターが出現しています");
+    newNotifications.push(makeNotification("raid-monster-migration", "⚔️ レイドモンスターが出現しています"));
   }
+
+  // 状態と通知予定を先にDurable Objectへ保存する。
+  // Pushoverが一時失敗してもpendingNotificationsに残り、次回Cronで再送する。
+  const pendingBefore = (await stateGet(env, "pendingNotifications")) || [];
+  const pendingMerged = mergePendingNotifications(pendingBefore, newNotifications);
 
   await statePut(env, "state", current);
   await statePut(env, "cookieJar", jar);
+  await statePut(env, "pendingNotifications", pendingMerged);
 
-  for (const message of notifications) {
-    await sendNotification(env, message);
-  }
+  const delivery = await flushPendingNotifications(env);
 
   return {
     ok: true,
     manual,
     current,
     previous,
-    notifications,
+    notifications: newNotifications.map((n) => n.message),
+    pendingNotificationCount: delivery.pendingCount,
+    notificationError: delivery.error,
+    raidEventPageOk: raidEvent.ok,
+    raidEventPageError: raidEvent.error,
     ajaxSummary: {
       full_recovery_date: data.full_recovery_date,
       gold_collect: data.gold_collect,
@@ -383,8 +255,50 @@ async function runMonitor(env, manual) {
       build_count: Array.isArray(data.build_data) ? data.build_data.length : null,
       active_build_count: activeBuildIds.length,
       active_build_ids: activeBuildIds
-    },
+    }
   };
+}
+
+function makeNotification(type, message) {
+  return {
+    id: type + "|" + new Date().toISOString(),
+    message,
+    createdAt: new Date().toISOString()
+  };
+}
+
+function mergePendingNotifications(existing, added) {
+  const all = Array.isArray(existing) ? existing.slice() : [];
+  const ids = new Set(all.map((n) => n && n.id).filter(Boolean));
+
+  for (const item of added) {
+    if (!item || !item.id || ids.has(item.id)) continue;
+    all.push(item);
+    ids.add(item.id);
+  }
+
+  return all;
+}
+
+async function flushPendingNotifications(env) {
+  let pending = (await stateGet(env, "pendingNotifications")) || [];
+  if (!Array.isArray(pending)) pending = [];
+
+  while (pending.length > 0) {
+    const item = pending[0];
+
+    try {
+      await sendNotification(env, item.message);
+      pending.shift();
+      await statePut(env, "pendingNotifications", pending);
+    } catch (e) {
+      const message = e && e.message ? e.message : String(e);
+      console.error("NOTIFICATION DELIVERY ERROR:", message);
+      return { pendingCount: pending.length, error: message };
+    }
+  }
+
+  return { pendingCount: 0, error: null };
 }
 
 function getActiveBuildIds(buildData) {

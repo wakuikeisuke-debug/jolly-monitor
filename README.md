@@ -62,3 +62,21 @@ Two raid signals are monitored separately:
 
 Notifications are transition-based. On migration from an older saved state,
 if the event or monster is already active, one initial notification is sent.
+
+
+## Temporary diagnostics
+
+Temporary public diagnostic endpoints are enabled in this build:
+
+- `/diagnose`
+  - checks Cron heartbeat, Durable Object, stored cookie, Ajax, login retry,
+    raid-event page parsing, and presence of Pushover bindings
+  - does not expose secret values
+  - does not send a notification
+- `/diagnose-notification`
+  - sends one Pushover test notification
+
+The scheduled handler now stores `cronHeartbeat` in the Durable Object on every run,
+including the last error message when monitoring fails.
+
+Remove both diagnostic endpoints after troubleshooting.

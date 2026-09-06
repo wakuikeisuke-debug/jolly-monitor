@@ -21,7 +21,7 @@ export class JollyState extends DurableObject {
 
 export default {
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(runMonitor(env, false));
+    ctx.waitUntil(runScheduledMonitor(env));
   },
 
   async fetch(request, env, ctx) {
@@ -30,6 +30,19 @@ export default {
 
       if (url.pathname === "/health") {
         return json({ ok: true, service: "jolly-monitor" });
+      }
+
+      if (url.pathname === "/diagnose") {
+        const result = await diagnose(env);
+        return json(result, result.ok ? 200 : 500);
+      }
+
+      if (url.pathname === "/diagnose-notification") {
+        const notification = await sendNotification(
+          env,
+          "JOLLY ROGER監視の診断テスト通知です。"
+        );
+        return json({ ok: true, notification });
       }
 
       return json({ ok: false, error: "Not Found" }, 404);
@@ -62,6 +75,181 @@ async function stateGet(env, key) {
 async function statePut(env, key, value) {
   const stub = await stateStub(env);
   await stub.put(key, value);
+}
+
+
+async function runScheduledMonitor(env) {
+  const startedAt = new Date().toISOString();
+
+  try {
+    await statePut(env, "cronHeartbeat", {
+      startedAt,
+      finishedAt: null,
+      ok: null,
+      error: null
+    });
+
+    const result = await runMonitor(env, false);
+
+    await statePut(env, "cronHeartbeat", {
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      ok: true,
+      error: null,
+      current: result.current
+    });
+
+    return result;
+  } catch (e) {
+    const message = e && e.message ? e.message : String(e);
+
+    try {
+      await statePut(env, "cronHeartbeat", {
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        ok: false,
+        error: message
+      });
+    } catch (_) {}
+
+    console.error("CRON ERROR:", message);
+    throw e;
+  }
+}
+
+async function diagnose(env) {
+  const report = {
+    ok: false,
+    checkedAt: new Date().toISOString(),
+    bindings: {
+      JOLLY_ID: !!env.JOLLY_ID,
+      JOLLY_PASSWORD: !!env.JOLLY_PASSWORD,
+      JOLLY_STATE: !!env.JOLLY_STATE,
+      PUSHOVER_APP_TOKEN: !!env.PUSHOVER_APP_TOKEN,
+      PUSHOVER_USER_KEY: !!env.PUSHOVER_USER_KEY
+    },
+    cronHeartbeat: null,
+    durableObject: null,
+    storedCookie: null,
+    ajaxWithStoredCookie: null,
+    loginRetry: null,
+    raidEventPage: null,
+    state: null,
+    pushover: {
+      configured: !!env.PUSHOVER_APP_TOKEN && !!env.PUSHOVER_USER_KEY
+    }
+  };
+
+  try {
+    report.cronHeartbeat = (await stateGet(env, "cronHeartbeat")) || null;
+    report.state = (await stateGet(env, "state")) || null;
+
+    const storedJar = (await stateGet(env, "cookieJar")) || {};
+    report.durableObject = { ok: true };
+    report.storedCookie = {
+      entryCount: Object.keys(storedJar).length
+    };
+
+    let jar = { ...storedJar };
+    let ajax = null;
+
+    try {
+      ajax = await fetchAjax(jar);
+      report.ajaxWithStoredCookie = {
+        ok: !!ajax.ok,
+        finalUrl: ajax.finalUrl || null,
+        preview:
+          ajax.ok
+            ? null
+            : String(ajax.preview || "").slice(0, 120)
+      };
+    } catch (e) {
+      report.ajaxWithStoredCookie = {
+        ok: false,
+        error: e && e.message ? e.message : String(e)
+      };
+    }
+
+    if (!ajax || !ajax.ok) {
+      const freshJar = {};
+
+      try {
+        await login(env, freshJar);
+        const retry = await fetchAjax(freshJar);
+
+        report.loginRetry = {
+          loginCallCompleted: true,
+          cookieEntryCount: Object.keys(freshJar).length,
+          ajaxOk: !!retry.ok,
+          finalUrl: retry.finalUrl || null,
+          preview:
+            retry.ok
+              ? null
+              : String(retry.preview || "").slice(0, 120)
+        };
+
+        if (retry.ok) {
+          ajax = retry;
+          jar = freshJar;
+        }
+      } catch (e) {
+        report.loginRetry = {
+          loginCallCompleted: false,
+          error: e && e.message ? e.message : String(e)
+        };
+      }
+    } else {
+      report.loginRetry = {
+        skipped: true,
+        reason: "stored cookie Ajax succeeded"
+      };
+    }
+
+    if (ajax && ajax.ok) {
+      const data = ajax.data || {};
+      report.ajaxData = {
+        ok: true,
+        fullRecoveryDatePresent:
+          Object.prototype.hasOwnProperty.call(data, "full_recovery_date"),
+        goldCollectPresent:
+          Object.prototype.hasOwnProperty.call(data, "gold_collect"),
+        raidMonsterFlagPresent:
+          Object.prototype.hasOwnProperty.call(data, "raid_monster_flg"),
+        raidMonsterFlag:
+          Object.prototype.hasOwnProperty.call(data, "raid_monster_flg")
+            ? data.raid_monster_flg
+            : null,
+        buildDataIsArray: Array.isArray(data.build_data)
+      };
+
+      try {
+        const raid = await fetchRaidEventState(jar);
+        report.raidEventPage = {
+          ok: true,
+          active: raid.active,
+          raw: raid.raw
+        };
+      } catch (e) {
+        report.raidEventPage = {
+          ok: false,
+          error: e && e.message ? e.message : String(e)
+        };
+      }
+    }
+
+    report.ok =
+      report.durableObject &&
+      report.durableObject.ok === true &&
+      report.ajaxData &&
+      report.ajaxData.ok === true &&
+      report.raidEventPage &&
+      report.raidEventPage.ok === true;
+
+    return report;
+  } catch (e) {
+    report.error = e && e.message ? e.message : String(e);
+    return report;
+  }
 }
 
 async function runMonitor(env, manual) {

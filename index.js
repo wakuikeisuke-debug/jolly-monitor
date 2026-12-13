@@ -40,7 +40,7 @@ export default {
       }, 500);
     }
   }
-};};
+};
 
 function json(value, status = 200) {
   return new Response(JSON.stringify(value, null, 2), {
@@ -63,7 +63,6 @@ async function statePut(env, key, value) {
   const stub = await stateStub(env);
   await stub.put(key, value);
 }
-
 
 async function runScheduledMonitor(env) {
   const startedAt = new Date().toISOString();
@@ -165,11 +164,17 @@ async function runMonitor(env, manual) {
 
   if (previous) {
     if (previous.rubyFull === false && current.rubyFull === true) {
-      newNotifications.push(makeNotification("ruby-full", "🔴 紅玉が満タンになりました"));
+      newNotifications.push(
+        makeNotification("ruby-full", "🔴 紅玉が満タンになりました")
+      );
     }
+
     if (previous.collectable === false && current.collectable === true) {
-      newNotifications.push(makeNotification("collectable", "💰 集金可能な建物があります"));
+      newNotifications.push(
+        makeNotification("collectable", "💰 集金可能な建物があります")
+      );
     }
+
     if (Array.isArray(previous.activeBuildIds)) {
       const finishedBuildIds = previous.activeBuildIds.filter(
         (id) => !current.activeBuildIds.includes(id)
@@ -190,21 +195,30 @@ async function runMonitor(env, manual) {
       previous.raidEventActive === false &&
       current.raidEventActive === true
     ) {
-      newNotifications.push(makeNotification("raid-event-start", "🏴‍☠️ レイドイベントが開始しました"));
+      newNotifications.push(
+        makeNotification("raid-event-start", "🏴‍☠️ レイドイベントが開始しました")
+      );
     }
 
     if (
       previous.raidMonsterPresent === false &&
       current.raidMonsterPresent === true
     ) {
-      newNotifications.push(makeNotification("raid-monster", "⚔️ レイドモンスターが出現しました"));
+      newNotifications.push(
+        makeNotification("raid-monster", "⚔️ レイドモンスターが出現しました")
+      );
     }
   } else {
     if (raidEvent.ok && current.raidEventActive === true) {
-      newNotifications.push(makeNotification("raid-event-initial", "🏴‍☠️ レイドイベントが開始しています"));
+      newNotifications.push(
+        makeNotification("raid-event-initial", "🏴‍☠️ レイドイベントが開始しています")
+      );
     }
+
     if (current.raidMonsterPresent === true) {
-      newNotifications.push(makeNotification("raid-monster-initial", "⚔️ レイドモンスターが出現しています"));
+      newNotifications.push(
+        makeNotification("raid-monster-initial", "⚔️ レイドモンスターが出現しています")
+      );
     }
   }
 
@@ -214,7 +228,9 @@ async function runMonitor(env, manual) {
     typeof previous.raidEventActive !== "boolean" &&
     current.raidEventActive === true
   ) {
-    newNotifications.push(makeNotification("raid-event-migration", "🏴‍☠️ レイドイベントが開始しています"));
+    newNotifications.push(
+      makeNotification("raid-event-migration", "🏴‍☠️ レイドイベントが開始しています")
+    );
   }
 
   if (
@@ -222,13 +238,18 @@ async function runMonitor(env, manual) {
     typeof previous.raidMonsterPresent !== "boolean" &&
     current.raidMonsterPresent === true
   ) {
-    newNotifications.push(makeNotification("raid-monster-migration", "⚔️ レイドモンスターが出現しています"));
+    newNotifications.push(
+      makeNotification("raid-monster-migration", "⚔️ レイドモンスターが出現しています")
+    );
   }
 
   // 状態と通知予定を先にDurable Objectへ保存する。
   // Pushoverが一時失敗してもpendingNotificationsに残り、次回Cronで再送する。
   const pendingBefore = (await stateGet(env, "pendingNotifications")) || [];
-  const pendingMerged = mergePendingNotifications(pendingBefore, newNotifications);
+  const pendingMerged = mergePendingNotifications(
+    pendingBefore,
+    newNotifications
+  );
 
   await statePut(env, "state", current);
   await statePut(env, "cookieJar", jar);
@@ -252,7 +273,9 @@ async function runMonitor(env, manual) {
       next_collect_time: data.next_collect_time,
       raid_event_start_flg: raidEvent.raw,
       raid_monster_flg: data.raid_monster_flg,
-      build_count: Array.isArray(data.build_data) ? data.build_data.length : null,
+      build_count: Array.isArray(data.build_data)
+        ? data.build_data.length
+        : null,
       active_build_count: activeBuildIds.length,
       active_build_ids: activeBuildIds
     }
@@ -317,6 +340,7 @@ async function fetchRaidEventState(jar) {
     jar,
     12
   );
+
   const html = await res.text();
 
   const match = html.match(
@@ -351,7 +375,6 @@ async function fetchAjax(jar) {
   }
 }
 
-
 async function login(env, jar) {
   const loginPage = await requestWithJar(
     GAME_AJAX,
@@ -362,11 +385,29 @@ async function login(env, jar) {
 
   const html = await loginPage.text();
 
-  const skeyMatch = html.match(
-    /name=["']skey["'][^>]*value=["']?([^"'>\s]+)/
+  // inputタグを先に特定し、そのタグ内からvalueを探す。
+  // name属性とvalue属性の順序が変わってもskeyを取得できる。
+  const skeyInput = (html.match(/<input\b[^>]*>/gi) || [])
+    .find((tag) => /\bname\s*=\s*["']skey["']/i.test(tag));
+
+  const valueMatch = skeyInput?.match(
+    /\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
   );
 
-  if (!skeyMatch) {
+  const skey = valueMatch?.[1] ?? valueMatch?.[2] ?? valueMatch?.[3];
+
+  if (!skey) {
+    const pageUrl = new URL(loginPage.url);
+
+    console.error("LOGIN PAGE DIAGNOSTIC", {
+      status: loginPage.status,
+      finalUrl: pageUrl.origin + pageUrl.pathname,
+      contentType: loginPage.headers.get("content-type"),
+      htmlLength: html.length,
+      hasSkeyField: /name\s*=\s*["']skey["']/i.test(html),
+      looksLikeBlockPage: /captcha|アクセスが集中|しばらく待って/i.test(html)
+    });
+
     throw new Error("ログイン画面からskeyを取得できませんでした");
   }
 
@@ -382,7 +423,7 @@ async function login(env, jar) {
   ).toString();
 
   const body = new URLSearchParams({
-    skey: skeyMatch[1],
+    skey,
     id: env.JOLLY_ID,
     password: env.JOLLY_PASSWORD,
     keeplogininfo: "1"
@@ -420,7 +461,7 @@ async function requestWithJar(url, options, jar, maxRedirects) {
       headers.set(
         "user-agent",
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) " +
-        "AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+          "AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
       );
     }
 
@@ -596,10 +637,10 @@ async function sendNotification(env, message) {
   }
 
   const body = new URLSearchParams({
-    token: token,
-    user: user,
+    token,
+    user,
     title: "JOLLY ROGER",
-    message: message,
+    message,
     priority: "0"
   });
 
@@ -616,9 +657,9 @@ async function sendNotification(env, message) {
   if (!res.ok) {
     throw new Error(
       "Pushover送信失敗 HTTP " +
-      res.status +
-      " " +
-      text.slice(0, 200)
+        res.status +
+        " " +
+        text.slice(0, 200)
     );
   }
 
@@ -628,17 +669,12 @@ async function sendNotification(env, message) {
   } catch (_) {}
 
   if (parsed && parsed.status !== 1) {
-    throw new Error(
-      "Pushover送信失敗 " + text.slice(0, 200)
-    );
+    throw new Error("Pushover送信失敗 " + text.slice(0, 200));
   }
 
   return {
     sent: true,
     status: res.status,
-    request:
-      parsed && parsed.request
-        ? parsed.request
-        : null
+    request: parsed && parsed.request ? parsed.request : null
   };
 }

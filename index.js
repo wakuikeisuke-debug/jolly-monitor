@@ -678,3 +678,60 @@ async function sendNotification(env, message) {
     request: parsed && parsed.request ? parsed.request : null
   };
 }
+function summarizeAuthPage(res, html, fallbackUrl) {
+  const url = new URL(res.url || fallbackUrl);
+
+  const title = (
+    html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || ""
+  )
+    .replace(/<[^>]*>/g, "")
+    .replace(/[A-Za-z0-9_-]{16,}/g, "[redacted]")
+    .trim()
+    .slice(0, 100);
+
+  const fields = (html.match(/<input\b[^>]*>/gi) || [])
+    .map(tag =>
+      tag.match(/\bname\s*=\s*["']([^"']+)["']/i)?.[1]
+    )
+    .filter(name => name && /^[A-Za-z_][A-Za-z0-9_-]{0,31}$/.test(name))
+    .slice(0, 30);
+
+  return {
+    status: res.status,
+    finalUrl: url.origin + url.pathname.split(";")[0],
+    contentType: res.headers.get("content-type"),
+    title,
+    htmlLength: html.length,
+    hasForm: /<form\b/i.test(html),
+    fields,
+    hasSkey: /\bname\s*=\s*["']skey["']/i.test(html)
+  };
+}
+
+async function compareAuthPages(env, ajaxRes, ajaxHtml) {
+  const today = new Date().toISOString().slice(0, 10);
+  const key = "authDiagnosticDateV1";
+
+  // 追加調査はUTCで1日1回に制限する
+  if (await stateGet(env, key) === today) return;
+  await statePut(env, key, today);
+
+  console.log(
+    "AUTH DIAGNOSTIC AJAX",
+    summarizeAuthPage(ajaxRes, ajaxHtml, GAME_AJAX)
+  );
+
+  const mainRes = await requestWithJar(
+    GAME_MAIN,
+    { method: "GET" },
+    {},
+    8
+  );
+
+  const mainHtml = await mainRes.text();
+
+  console.log(
+    "AUTH DIAGNOSTIC MAIN",
+    summarizeAuthPage(mainRes, mainHtml, GAME_MAIN)
+  );
+}

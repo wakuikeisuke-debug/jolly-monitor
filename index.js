@@ -1,4 +1,4 @@
-// jolly-monitor v6.0 | index.js 全文。初期状態で定期監視は停止。
+// jolly-monitor v6.1 | index.js 全文。初期状態で定期監視は停止。
 // 既存の保存領域を読み、v6専用キーのみ更新。自動ログインなし。
 import { DurableObject } from "cloudflare:workers";
 
@@ -158,30 +158,64 @@ function apply(s, data, issue, now) {
   if(done) add("🏗️ 建築が完了しました（"+done+"件）");
   Object.assign(s,{issue:null,halt:false,wasHalted:false,retry:0,last:cur});
 }
-async function push(env,message) {
-  if(!configured(env)) return "PUSHOVER_CONFIG";
+function oldRequestCheck(){
   try {
-    const r=await fetch("https://api.pushover.net/1/messages.json",{
-      method:"POST",redirect:"error",signal:AbortSignal.timeout(8000),
-      body:new URLSearchParams({token:env.PUSHOVER_APP_TOKEN.trim(),user:env.PUSHOVER_USER_KEY.trim(),title:"JOLLY ROGER",message})});
-    if(!r.ok) return "PUSHOVER_HTTP_"+r.status;
-    return (await r.json())?.status===1 ? null : "PUSHOVER_REJECTED";
-  } catch {return "PUSHOVER_UNCONFIRMED";}
+    new Request("https://api.pushover.net/1/messages.json",{
+      method:"POST",redirect:"error",body:new URLSearchParams({message:"test"})});
+    return "OK";
+  } catch {return "REQUEST_INIT_FAILED";}
+}
+async function push(env,message,detail={}) {
+  if(!configured(env))return "PUSHOVER_CONFIG";
+  let timer,controller;
+  detail.HTTP=null;
+  detail.段階="準備";
+  try {
+    const form=new URLSearchParams({token:env.PUSHOVER_APP_TOKEN.trim(),
+      user:env.PUSHOVER_USER_KEY.trim(),title:"JOLLY ROGER",message,priority:"0"}).toString();
+    controller=new AbortController();
+    const req=new Request("https://api.pushover.net/1/messages.json",{
+      method:"POST",redirect:"manual",signal:controller.signal,
+      headers:{"Content-Type":"application/x-www-form-urlencoded"},body:form});
+    timer=setTimeout(()=>controller.abort(),15000);
+    detail.段階="送信";
+    const r=await fetch(req);
+    detail.HTTP=r.status;
+    if(r.status!==200){
+      detail.段階="HTTP応答";
+      if(r.body) await r.body.cancel().catch(()=>{});
+      return "PUSHOVER_HTTP_"+r.status;
+    }
+    detail.段階="本文読取";
+    const raw=await r.text();
+    detail.段階="JSON解析";
+    if(!raw.trim())return "PUSHOVER_EMPTY_RESPONSE";
+    let json;
+    try {json=JSON.parse(raw);}catch{return "PUSHOVER_NOT_JSON";}
+    detail.段階="受付判定";
+    if(json?.status!==1)return json?.status===0?"PUSHOVER_REJECTED":"PUSHOVER_UNKNOWN_STATUS";
+    detail.段階="受付成功";
+    return null;
+  } catch(e) {
+    detail.種類=["AbortError","TimeoutError","TypeError","RangeError"].includes(e?.name)?e.name:"Other";
+    if(controller?.signal.aborted||["AbortError","TimeoutError"].includes(detail.種類))return "PUSHOVER_TIMEOUT";
+    return detail.段階==="準備"?"PUSHOVER_REQUEST_INIT":detail.段階==="送信"?"PUSHOVER_FETCH_ERROR":"PUSHOVER_RESPONSE_ERROR";
+  } finally {if(timer!==undefined)clearTimeout(timer);}
 }
 export class JollyState extends DurableObject {
   async diagnose(action) {
     if(action==="test") return this.testAlerts();
     const all=await this.ctx.storage.get(["state","cronHeartbeat","cookieJar",KEY,TEST]);
     const s=all.get(KEY)||initial();
-    return {...summarize(all,Date.now()),版:"v6",旧記録の説明:"日本時間欄とCookie集計は旧版の保存データです",
+    return {...summarize(all,Date.now()),版:"v6.1",旧記録の説明:"日本時間欄とCookie集計は旧版の保存データです",
       v6:{監視設定:enabled(this.env),送信設定あり:configured(this.env),
         ゲーム用Cookie候補あり:Boolean(gameCookie(all.get("cookieJar"),Date.now())),
         障害停止中:s.halt,最終確認:jst(s.checkedAt),最終取得:jst(s.last?.at),原因:s.issue,
-        通知待ち:s.pending.length,通知エラー:s.delivery,模擬テスト:all.get(TEST)||null}};
+        通知待ち:s.pending.length,通知エラー:s.delivery,再送保留:Boolean(s.deliveryHold),模擬テスト:all.get(TEST)||null}};
   }
   async testAlerts() {
     const store=this.ctx.storage;
-    if(!configured(this.env)) return {版:"v6",結果:"PUSHOVER_CONFIG"};
+    if(!configured(this.env)) return {版:"v6.1",結果:"PUSHOVER_CONFIG"};
     const start=Date.now();
     const prev=await this.ctx.blockConcurrencyWhile(async()=>{
       const p=await store.get(TEST);
@@ -189,21 +223,22 @@ export class JollyState extends DurableObject {
       await store.put(TEST,{at:start,結果:"実行中または中断"});
       return null;
     });
-    if(prev) return {版:"v6",再送なし:true,前回:prev};
+    if(prev) return {版:"v6.1",再送なし:true,前回:prev};
     const tmp=initial();
     apply(tmp,null,"GAME_AJAX_HTTP_403",start);
     // 模擬データだけで復旧判定を試す。実際の監視状態は変更しない。
     const mock={full_recovery_date:"13:20",raid_monster_flg:0,gold_collect:0,build_data:[]};
     const checked=await validateJollyAjax(Response.json(mock));
     apply(tmp,checked.data,null,start+1);
-    const a={at:start,異常通知:"未実行",復旧通知:"未実行"};
+    const a={at:start,旧形式の構築:oldRequestCheck(),詳細:[],異常通知:"未実行",復旧通知:"未実行"};
     for (const [i,k] of ["異常通知","復旧通知"].entries()){
-      const err=await push(this.env,"【模擬テスト "+(i+1)+"/2】"+tmp.pending[i].message+"（実際の監視状態は変更なし）");
+      const detail={}; a.詳細.push(detail);
+      const err=await push(this.env,"【模擬テスト "+(i+1)+"/2】"+tmp.pending[i].message+"（実際の監視状態は変更なし）",detail);
       a[k]=err||"受付成功";
       if(err) break;
     }
     await store.put(TEST,a);
-    return {版:"v6",日時:jst(start),異常通知:a.異常通知,復旧通知:a.復旧通知,ゲーム通信:0};
+    return {版:"v6.1",日時:jst(start),異常通知:a.異常通知,復旧通知:a.復旧通知,旧形式の構築:a.旧形式の構築,詳細:a.詳細,ゲーム通信:0};
   }
   async tick() {
     if(!enabled(this.env)||this.busy)return;
@@ -216,7 +251,7 @@ export class JollyState extends DurableObject {
       // 同じ識別子のままでは再試行しない。保存Cookieが無効なら通信なし。
       const recoveryId=String(this.env.JOLLY_RECOVERY_ID||"").trim();
       if(recoveryId && s.recoveryId!==recoveryId) {
-        s.recoveryId=recoveryId;
+        s.recoveryId=recoveryId; s.deliveryHold=false; s.next=0;
         if(s.halt && s.pending.length<80) {s.halt=false;s.retry=0;}
         await store.put(KEY,s);
       }
@@ -238,12 +273,13 @@ export class JollyState extends DurableObject {
         if(s.pending.length>=80 && !s.halt)apply(s,null,"QUEUE_LIMIT",now);
         await store.put(KEY,s);
       }
-      if(!s.pending.length||now<s.next)return;
+      if(!s.pending.length||now<s.next||s.deliveryHold)return;
       const batch=s.pending.slice(0,5);
       const err=await push(this.env,batch.map(x=>jst(x.at)+" "+x.message).join("\n"));
       s.delivery=err;
       if(err) {
         s.failures++;
+        s.deliveryHold=!/^PUSHOVER_HTTP_5[0-9]{2}$/.test(err);
         s.next=now+Math.min(3600000,60000*2**Math.min(s.failures,6));
         console.error("JOLLY_V6",err);
       } else {
@@ -257,14 +293,14 @@ export default {
   async scheduled(controller,env) { if(enabled(env)) await env.JOLLY_STATE.get(env.JOLLY_STATE.idFromName("main")).tick(); },
   async fetch(request, env) {
     const u = new URL(request.url);
-    if (u.pathname === "/health") return Response.json({ok:true,mode:"monitor-v6",enabled:enabled(env)},{headers});
+    if (u.pathname === "/health") return Response.json({ok:true,mode:"monitor-v6.1",enabled:enabled(env)},{headers});
     if (u.protocol !== "https:") return page("HTTPS required",400);
     const diagnosticPage = ["/", "/diagnostic", "/diagnostic/"].includes(u.pathname);
     // Display forms for GET even when a link adds query parameters.
     if (request.method === "GET" && diagnosticPage) {
       return new Response(`<!doctype html><html lang="ja"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>JOLLY 監視診断 v6</title><h2>JOLLY 監視診断 v6</h2>
+<title>JOLLY 監視診断 v6.1</title><h2>JOLLY 監視診断 v6.1</h2>
 <style>body{font:17px system-ui;max-width:32rem;margin:2rem auto;padding:0 1rem}input,button{box-sizing:border-box;font:inherit;padding:.7rem;width:100%}button{background:#134764;color:white;border:0;border-radius:10px}button[value=test]{background:#71430c}</style>
 <p>監視設定　${enabled(env)?"有効（稼働状況は保存記録を確認）":"停止"}</p>
 <p>保存記録の確認と通知テストではゲームへ通信しません。</p>

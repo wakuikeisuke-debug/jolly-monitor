@@ -1,8 +1,7 @@
 // jolly-monitor 一時診断専用。通常監視と通知は停止。元のコードは別途保管してください。
 import { DurableObject } from "cloudflare:workers";
 
-const target = "https://yamada.kaizoku-jolly.com/ajax.php?M=main&A=default";
-const marker = "diagnosis:403-details:20261217:v4";
+
 const headers = {
   "cache-control": "no-store",
   "referrer-policy": "same-origin",
@@ -13,84 +12,72 @@ function page(text, status = 200) {
   return new Response(text, {status, headers: {...headers, "content-type":"text/plain; charset=utf-8"}});
 }
 
+
+function ms(value) {
+  const t = typeof value === "string" ? Date.parse(value) : value;
+  return Number.isFinite(t) && Math.abs(t) < 8e15 ? t : null;
+}
+function jst(t) {
+  return t == null ? null : new Date(t + 32400000).toISOString().slice(0,19).replace("T"," ");
+}
+// 動作中のゲームへ問い合わせず、旧コードのHTTPS宛先判定だけを再現する。
+// 複数行に同じCookieが該当する場合がある。数値は認証の有効性を表さない。
+const destinations = [
+  ["ゲーム情報","yamada.kaizoku-jolly.com","/ajax.php"],
+  ["ゲームメイン","yamada.kaizoku-jolly.com","/"],
+  ["ヤマダ入口","sp.mymd.jp","/smrt/gpf.php"],
+  ["認証ページ候補","sp.mymd.jp","/smrt/index.php"],
+  ["連携先候補","gpf.mymd.jp","/token/create/"]
+];
+
+function summarize(all, now) {
+  const last = ms(all.get("state")?.checkedAt);
+  const hb = ms(all.get("cronHeartbeat")?.startedAt);
+  const jar = all.get("cookieJar");
+  const result = {版:"v5",日本時間:{最終状態:last===null?null:jst(last),最終Cron:jst(hb),診断:jst(now)}};
+  if (!jar || typeof jar !== "object" || Array.isArray(jar) || jar instanceof Map)
+    return {...result,結果:"保存記録なし・形式不明"};
+  const saved = Object.values(jar);
+  const rows = saved.filter(c=>c && typeof c.name==="string" && c.name &&
+    typeof c.domain==="string" && c.domain && (c.path==null || typeof c.path==="string") &&
+    typeof c.value==="string" && (c.expires==null || Number.isFinite(c.expires)));
+  const alive = (c,t)=>c.expires==null || c.expires>t;
+  const domainMatch = (c,h)=>h===c.domain.toLowerCase() || h.endsWith("."+c.domain.toLowerCase());
+  const oldMatch = (c,h,p)=>domainMatch(c,h) && p.startsWith(c.path||"/");
+  const pathOK = (c,p)=>{
+    const path=c.path||"/";
+    return p===path || p.startsWith(path.endsWith("/")?path:path+"/");
+  };
+  const current = rows.filter(c=>alive(c,now));
+  const count = (list,fn)=>list.filter(fn).length;
+  const game = c=>oldMatch(c,...destinations[0].slice(1));
+  const partner = c=>destinations.slice(2).some(([,h,p])=>oldMatch(c,h,p));
+  result.保存集計 = {
+    総数:saved.length,形式不明:saved.length-rows.length,
+    期限切れ:rows.length-current.length,
+    期限指定なし:count(current,c=>c.expires==null),
+    現在ゲーム情報宛:count(current,game),
+    現在ゲーム情報対象外かつヤマダ側候補:count(current,c=>!game(c)&&partner(c)),
+    現在どの宛先にも該当せず:count(current,c=>!destinations.some(([,h,p])=>oldMatch(c,h,p)))
+  };
+  result.旧コードの送信候補数 = {};
+  for(const [label,h,p] of destinations){
+    const matched=rows.filter(c=>oldMatch(c,h,p));
+    const eligible=matched.filter(c=>alive(c,now));
+    const at=t=>t===null?null:count(matched,c=>alive(c,t));
+    result.旧コードの送信候補数[label]={
+      最終状態時点:at(last),最終Cron時点:at(hb),現在:eligible.length,
+      現在の同名重複分:eligible.length-new Set(eligible.map(c=>c.name)).size,
+      現在のパス境界不一致:count(eligible,c=>!pathOK(c,p)),
+      現在の親ドメイン一致:count(eligible,c=>c.domain.toLowerCase()!==h)
+    };
+  }
+  result.注記="保存スナップショットからの推定。宛先間に重複あり。実送信・ログイン可否は不明。";
+  return result;
+}
 export class JollyState extends DurableObject {
   async diagnose() {
-    const storage = this.ctx.storage;
-    const reservation = await this.ctx.blockConcurrencyWhile(async () => {
-      const existing = await storage.get(marker);
-      if (existing) return {existing};
-      const at = new Date().toISOString();
-      await storage.put(marker, {at, result:"STARTED_OR_INTERRUPTED"});
-      return {at};
-    });
-    if (reservation.existing) return {...reservation.existing,cached:true};
-    const report = {at:reservation.at, sentCookie:false, sentPassword:false};
-    try {
-      // Only one request. Do not submit a login or follow redirects.
-      const res = await fetch(target, {
-        method:"GET", redirect:"manual", signal:AbortSignal.timeout(12000)
-      });
-      report.status = res.status;
-      const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-      report.format = mime.includes("json") ? "JSON" : mime === "text/html" ? "HTML" : "OTHER";
-      const server = (res.headers.get("server") || "").toLowerCase();
-      report.serverType = /cloudflare/.test(server) ? "CLOUDFLARE" :
-        /nginx/.test(server) ? "NGINX" : /apache/.test(server) ? "APACHE" :
-        /awselb/.test(server) ? "AWS_ELB" : server ? "OTHER" : null;
-      report.cfRayPresent = res.headers.has("cf-ray");
-      report.cfChallenge = res.headers.get("cf-mitigated") === "challenge";
-      const et = (res.headers.get("cf-error-type") || "").trim();
-      report.cfErrorType = /^\d{3,4}$/.test(et) ? et : et ? "OTHER" : null;
-      report.cfErrorOriginPresent = res.headers.has("cf-error-origin");
-      if (res.status >= 300 && res.status < 400) {
-        report.result = "REDIRECT";
-        const loc = res.headers.get("location");
-        report.redirectDestination = "UNKNOWN";
-        if (loc) {
-          try {
-            const h = new URL(loc,target).hostname;
-            report.redirectDestination = ["yamada.kaizoku-jolly.com","sp.mymd.jp","gpf.mymd.jp"].includes(h) ? h : "OTHER";
-          } catch {}
-        }
-        if (res.body) await res.body.cancel().catch(() => {});
-      } else {
-        // Inspect at most 32 KiB, and never return or store the raw response.
-        const limit = 32768;
-        let body = "", size = 0;
-        const decoder = new TextDecoder();
-        if (res.body) {
-          const reader = res.body.getReader();
-          try {
-            while (size < limit) {
-              const {done,value} = await reader.read();
-              if (done) break;
-              const part = value.subarray(0,limit-size);
-              size += part.byteLength;
-              body += decoder.decode(part,{stream:true});
-            }
-            body += decoder.decode();
-          } finally {
-            await reader.cancel().catch(() => {});
-          }
-        }
-        report.bytesInspected = size;
-        report.bodyCapped = size >= limit;
-        if (report.format === "HTML") {
-          report.pageHints = {
-            cloudflareBrand: /cloudflare|cf-error-details|cf-error-overview/i.test(body),
-            accessDenied: /access\s+denied|request\s+blocked|forbidden|アクセス.{0,12}(拒否|制限)/i.test(body),
-            challenge: /cf-chl-|challenge-platform|just a moment|attention required/i.test(body),
-            error1020: /(?:error(?:\s+code)?|エラーコード)\s*(?:<[^>]*>\s*)*[:：]?\s*(?:<[^>]*>\s*)*1020\b/i.test(body),
-            loginField: /<input\b[^>]*\bname\s*=\s*["']?skey\b/i.test(body)
-          };
-        }
-        report.result = res.ok ? "HTTP_OK" : "HTTP_ERROR";
-      }
-    } catch {
-      report.result = "REQUEST_OR_RESPONSE_ERROR";
-    }
-    await storage.put(marker,report);
-    return {...report,cached:false};
+    return summarize(await this.ctx.storage.get(["state","cronHeartbeat","cookieJar"]),Date.now());
   }
 }
 
@@ -98,18 +85,21 @@ export default {
   async scheduled() { /* 定期アクセスを行わない */ },
   async fetch(request, env) {
     const u = new URL(request.url);
-    if (u.pathname === "/health") return Response.json({ok:true,mode:"403-details-v4",monitoring:false},{headers});
-    if (u.pathname !== "/diagnostic" || u.search || u.protocol !== "https:") return page("Not found",404);
-    if (request.method === "GET") {
+    if (u.pathname === "/health") return Response.json({ok:true,mode:"cookie-audit-v5",monitoring:false},{headers});
+    if (u.protocol !== "https:") return page("HTTPS required",400);
+    const diagnosticPage = ["/", "/diagnostic", "/diagnostic/"].includes(u.pathname);
+    // Display forms for GET even when a link adds query parameters.
+    if (request.method === "GET" && diagnosticPage) {
       return new Response(`<!doctype html><html lang="ja"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>JOLLY 403応答診断 v4</title><h2>JOLLY 403応答診断 v4</h2>
-<p>通常監視は停止中です。初回だけ未認証のGETを1回行います。ログイン、Cookie送信、通知送信、リダイレクト追跡は行いません。再実行時は記録を表示します。</p>
+<title>JOLLY Cookie保存診断 v5</title><h2>JOLLY Cookie保存診断 v5</h2>
+<p>通常監視は停止中です。保存済みの情報から送信候補数だけを集計します。ゲームへの通信・通知・保存内容の変更は行いません。</p>
 <form method="post" action="/diagnostic" autocomplete="off">
 <label>診断専用キー（ゲームの暗証番号は入力しないでください）<br>
 <input type="password" name="key" required minlength="24" maxlength="128" autocomplete="off"></label>
-<p><button>403応答を1回だけ確認する</button></p></form></html>`,{headers:{...headers,"content-type":"text/html; charset=utf-8"}});
+<p><button>保存記録を集計する</button></p></form></html>`,{headers:{...headers,"content-type":"text/html; charset=utf-8"}});
     }
+    if (u.pathname !== "/diagnostic" || u.search) return page("Not found",404);
     if (request.method !== "POST") return page("D01 送信方法を確認してください。",405);
     if (request.headers.get("origin") !== u.origin)
       return page("D02 送信元を確認できません。Safariの新しいタブで診断画面を開き直してください。",403);
